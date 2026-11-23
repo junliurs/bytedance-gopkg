@@ -88,6 +88,13 @@ func WithBackwardValues(ctx context.Context) context.Context {
 	return ctx
 }
 
+// HasBackwardValues reports whether the context has a backward-values
+// receiver. It performs no allocation and is safe on a nil-free context.
+func HasBackwardValues(ctx context.Context) bool {
+	_, ok := ctx.Value(bwCtxKeyRecv).(*bwCtxValue)
+	return ok
+}
+
 // RecvBackwardValue gets a value associated with the given key that is set by
 // `SetBackwardValue` or `SetBackwardValues`.
 func RecvBackwardValue(ctx context.Context, key string) (val string, ok bool) {
