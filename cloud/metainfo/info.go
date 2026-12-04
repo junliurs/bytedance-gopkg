@@ -349,3 +349,31 @@ func WithValues(ctx context.Context, kvs ...string) context.Context {
 
 	return withNode(ctx, n)
 }
+
+// TransferForwardWithString sets a framework value at the same boundary that
+// publishes the forwarded metadata. Incoming contexts keep their original node.
+func TransferForwardWithString(ctx context.Context, key, value string) context.Context {
+	n := getNode(ctx)
+	if n == nil || (len(n.transient) == 0 && len(n.stale) == 0) {
+		return context.WithValue(ctx, key, value)
+	}
+	return &forwardStringContext{Context: ctx, key: key, value: value,
+		forward: node{persistent: n.persistent, stale: n.transient}}
+}
+
+type forwardStringContext struct {
+	context.Context
+	key     string
+	value   interface{}
+	forward node
+}
+
+func (c *forwardStringContext) Value(key interface{}) interface{} {
+	if key == ctxKey {
+		return &c.forward
+	}
+	if k, ok := key.(string); ok && k == c.key {
+		return c.value
+	}
+	return c.Context.Value(key)
+}

@@ -16,8 +16,15 @@ package metainfo
 
 import (
 	"context"
+	"os"
 	"sync"
 )
+
+// backwardInlineEnabled stores a few backward keys in inline slots instead of
+// a locked map. Off by default so one binary can compare both paths.
+var backwardInlineEnabled = os.Getenv("KITEX_BACKWARD_INLINE") == "1"
+
+const backwardInlineSlots = 4
 
 type bwCtxKeyType int
 
@@ -29,16 +36,28 @@ const (
 type bwCtxValue struct {
 	sync.RWMutex
 	kvs map[string]string
+	n   int
+	ks  [backwardInlineSlots]string
+	vs  [backwardInlineSlots]string
 }
 
 func newBackwardCtxValues() *bwCtxValue {
-	return &bwCtxValue{
-		kvs: make(map[string]string),
+	p := &bwCtxValue{}
+	if !backwardInlineEnabled {
+		p.kvs = make(map[string]string)
 	}
+	return p
 }
 
 func (p *bwCtxValue) get(k string) (v string, ok bool) {
 	p.RLock()
+	for i := 0; i < p.n; i++ {
+		if p.ks[i] == k {
+			v, ok = p.vs[i], true
+			p.RUnlock()
+			return
+		}
+	}
 	v, ok = p.kvs[k]
 	p.RUnlock()
 	return
@@ -46,8 +65,11 @@ func (p *bwCtxValue) get(k string) (v string, ok bool) {
 
 func (p *bwCtxValue) getAll() (m map[string]string) {
 	p.RLock()
-	if cnt := len(p.kvs); cnt > 0 {
+	if cnt := p.n + len(p.kvs); cnt > 0 {
 		m = make(map[string]string, cnt)
+		for i := 0; i < p.n; i++ {
+			m[p.ks[i]] = p.vs[i]
+		}
 		for k, v := range p.kvs {
 			m[k] = v
 		}
@@ -58,14 +80,34 @@ func (p *bwCtxValue) getAll() (m map[string]string) {
 
 func (p *bwCtxValue) set(k, v string) {
 	p.Lock()
-	p.kvs[k] = v
+	p.setLocked(k, v)
 	p.Unlock()
+}
+
+func (p *bwCtxValue) setLocked(k, v string) {
+	if backwardInlineEnabled {
+		for i := 0; i < p.n; i++ {
+			if p.ks[i] == k {
+				p.vs[i] = v
+				return
+			}
+		}
+		if p.n < backwardInlineSlots {
+			p.ks[p.n], p.vs[p.n] = k, v
+			p.n++
+			return
+		}
+	}
+	if p.kvs == nil {
+		p.kvs = make(map[string]string, 8)
+	}
+	p.kvs[k] = v
 }
 
 func (p *bwCtxValue) setMany(kvs []string) {
 	p.Lock()
 	for i := 0; i < len(kvs); i += 2 {
-		p.kvs[kvs[i]] = kvs[i+1]
+		p.setLocked(kvs[i], kvs[i+1])
 	}
 	p.Unlock()
 }
@@ -73,9 +115,31 @@ func (p *bwCtxValue) setMany(kvs []string) {
 func (p *bwCtxValue) setMap(kvs map[string]string) {
 	p.Lock()
 	for k, v := range kvs {
-		p.kvs[k] = v
+		p.setLocked(k, v)
 	}
 	p.Unlock()
+}
+
+func (p *bwCtxValue) lenValues() int {
+	p.RLock()
+	n := p.n + len(p.kvs)
+	p.RUnlock()
+	return n
+}
+
+func (p *bwCtxValue) rangeValues(fn func(k, v string) bool) {
+	p.RLock()
+	defer p.RUnlock()
+	for i := 0; i < p.n; i++ {
+		if !fn(p.ks[i], p.vs[i]) {
+			return
+		}
+	}
+	for k, v := range p.kvs {
+		if !fn(k, v) {
+			return
+		}
+	}
 }
 
 // WithBackwardValues returns a new context that allows passing key-value pairs
@@ -205,6 +269,38 @@ func AllBackwardValuesToSend(ctx context.Context) (m map[string]string) {
 		return p.getAll()
 	}
 	return
+}
+
+// BackwardValuesToSendSnapshot exposes the send-side values for iteration
+// without copying them into a map. Range holds the value lock for the duration
+// of the callback; callbacks must not call back into this value.
+type BackwardValuesToSendSnapshot struct {
+	p *bwCtxValue
+}
+
+// SnapshotBackwardValuesToSend returns a snapshot handle, or nil when the
+// context was not created with WithBackwardValuesToSend.
+func SnapshotBackwardValuesToSend(ctx context.Context) *BackwardValuesToSendSnapshot {
+	if p, ok := ctx.Value(bwCtxKeySend).(*bwCtxValue); ok {
+		return &BackwardValuesToSendSnapshot{p: p}
+	}
+	return nil
+}
+
+// Len reports the number of values in the snapshot.
+func (s *BackwardValuesToSendSnapshot) Len() int {
+	if s == nil || s.p == nil {
+		return 0
+	}
+	return s.p.lenValues()
+}
+
+// Range calls fn for each key-value pair until fn returns false.
+func (s *BackwardValuesToSendSnapshot) Range(fn func(k, v string) bool) {
+	if s == nil || s.p == nil {
+		return
+	}
+	s.p.rangeValues(fn)
 }
 
 // GetBackwardValue is an alias to `RecvBackwardValue`.

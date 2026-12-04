@@ -1,0 +1,195 @@
+// Copyright 2021 ByteDance Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package metainfo
+
+import (
+	"context"
+	"os"
+)
+
+// Direct TTHeader input generally supplies valid entries in a single category.
+// Keep the bounded size histogram and output storage request-local.
+var metaSinglePass = os.Getenv("KITEX_META_SINGLE_PASS") == "1"
+
+// Entry is one classified metainfo pair. Key is already stripped of the
+// category prefix. The caller must guarantee that (Category, Key) does not
+// repeat; the shared TTHeader block coalesces duplicate keys during decode.
+type Entry struct {
+	Key      string
+	Value    string
+	Category uint8
+}
+
+const (
+	CategoryPersistent uint8 = iota
+	CategoryTransient
+	CategoryStale
+)
+
+// SetMetaInfoFromEntries builds the node from classified entries in one pass.
+// It skips the prefix classification and duplicate scan of the pair path while
+// preserving the same category layout and merge semantics. Keys and values are
+// owned by the caller and must stay valid for the node's lifetime.
+func SetMetaInfoFromEntries(ctx context.Context, entries []Entry) context.Context {
+	if ctx == nil || len(entries) == 0 {
+		return ctx
+	}
+	if nd := getNode(ctx); nd != nil && nd.size() > 0 {
+		m := make(map[string]string, len(entries))
+		for _, e := range entries {
+			switch e.Category {
+			case CategoryTransient:
+				m[PrefixTransient+e.Key] = e.Value
+			case CategoryStale:
+				m[PrefixTransientUpstream+e.Key] = e.Value
+			default:
+				m[PrefixPersistent+e.Key] = e.Value
+			}
+		}
+		return SetMetaInfoFromMap(ctx, m)
+	}
+	nd := new(node)
+	if !fillEntryNode(nd, entries) {
+		return ctx
+	}
+	return withNode(ctx, nd)
+}
+
+// SetServerMetaInfoFromEntries publishes the incoming forward metadata and
+// its outgoing backward collector at the same server ReadMeta boundary.
+func SetServerMetaInfoFromEntries(ctx context.Context, entries []Entry) context.Context {
+	if old := getNode(ctx); ctx == nil || len(entries) == 0 || (old != nil && old.size() > 0) {
+		return WithBackwardValuesToSend(SetMetaInfoFromEntries(ctx, entries))
+	}
+	if _, exists := ctx.Value(bwCtxKeySend).(*bwCtxValue); exists {
+		return SetMetaInfoFromEntries(ctx, entries)
+	}
+	r := &serverEntryContext{Context: ctx}
+	if !fillEntryNode(&r.forward, entries) {
+		return WithBackwardValuesToSend(ctx)
+	}
+	if !backwardInlineEnabled {
+		r.backward.kvs = make(map[string]string)
+	}
+	return r
+}
+
+type serverEntryContext struct {
+	context.Context
+	forward  node
+	backward bwCtxValue
+}
+
+func (c *serverEntryContext) Value(key interface{}) interface{} {
+	switch key {
+	case ctxKey:
+		return &c.forward
+	case bwCtxKeySend:
+		return &c.backward
+	default:
+		return c.Context.Value(key)
+	}
+}
+
+func fillEntryNode(nd *node, entries []Entry) bool {
+	if metaSinglePass && len(entries) > 0 && len(entries) <= 64 {
+		return fillBoundedEntryNode(nd, entries)
+	}
+	var np, nt, ns int
+	for _, e := range entries {
+		if len(e.Key) == 0 || len(e.Value) == 0 {
+			continue
+		}
+		switch e.Category {
+		case CategoryTransient:
+			nt++
+		case CategoryStale:
+			ns++
+		default:
+			np++
+		}
+	}
+	if np+nt+ns == 0 {
+		return false
+	}
+	buf := make([]kv, np+nt+ns)
+	*nd = node{
+		persistent: buf[:np:np],
+		transient:  buf[np : np+nt : np+nt],
+		stale:      buf[np+nt:],
+	}
+	pi, ti, si := 0, 0, 0
+	for _, e := range entries {
+		if len(e.Key) == 0 || len(e.Value) == 0 {
+			continue
+		}
+		switch e.Category {
+		case CategoryTransient:
+			nd.transient[ti] = kv{key: e.Key, val: e.Value}
+			ti++
+		case CategoryStale:
+			nd.stale[si] = kv{key: e.Key, val: e.Value}
+			si++
+		default:
+			nd.persistent[pi] = kv{key: e.Key, val: e.Value}
+			pi++
+		}
+	}
+	return true
+}
+
+// Write persistent fields straight to their final positions. The other two
+// categories store only indices until the partition boundaries are known.
+// Preserve input order within each category, including empty/unknown handling.
+func fillBoundedEntryNode(nd *node, entries []Entry) bool {
+	var pending [64]uint8
+	var buf []kv
+	var np, nt, ns int
+	for i := range entries {
+		e := &entries[i]
+		if e.Key == "" || e.Value == "" {
+			continue
+		}
+		if buf == nil {
+			buf = make([]kv, len(entries))
+		}
+		switch e.Category {
+		case CategoryTransient:
+			pending[nt] = uint8(i)
+			nt++
+		case CategoryStale:
+			ns++
+			pending[len(pending)-ns] = uint8(i)
+		default:
+			buf[np] = kv{e.Key, e.Value}
+			np++
+		}
+	}
+	if buf == nil {
+		return false
+	}
+	nd.persistent = buf[:np:np]
+	nd.transient = buf[np : np+nt : np+nt]
+	nd.stale = buf[np+nt : np+nt+ns : np+nt+ns]
+	for i := range nd.transient {
+		e := &entries[pending[i]]
+		nd.transient[i] = kv{e.Key, e.Value}
+	}
+	for i := range nd.stale {
+		e := &entries[pending[len(pending)-1-i]]
+		nd.stale[i] = kv{e.Key, e.Value}
+	}
+	return true
+}
