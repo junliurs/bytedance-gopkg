@@ -7,10 +7,6 @@ import (
 )
 
 func TestBackwardInlineSlotsAndSnapshot(t *testing.T) {
-	old := backwardInlineEnabled
-	backwardInlineEnabled = true
-	defer func() { backwardInlineEnabled = old }()
-
 	p := newBackwardCtxValues()
 	ctx := context.WithValue(context.Background(), bwCtxKeySend, p)
 

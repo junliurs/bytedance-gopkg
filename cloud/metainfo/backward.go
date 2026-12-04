@@ -16,13 +16,8 @@ package metainfo
 
 import (
 	"context"
-	"os"
 	"sync"
 )
-
-// backwardInlineEnabled stores a few backward keys in inline slots instead of
-// a locked map. Off by default so one binary can compare both paths.
-var backwardInlineEnabled = os.Getenv("KITEX_BACKWARD_INLINE") == "1"
 
 const backwardInlineSlots = 4
 
@@ -42,11 +37,7 @@ type bwCtxValue struct {
 }
 
 func newBackwardCtxValues() *bwCtxValue {
-	p := &bwCtxValue{}
-	if !backwardInlineEnabled {
-		p.kvs = make(map[string]string)
-	}
-	return p
+	return &bwCtxValue{}
 }
 
 func (p *bwCtxValue) get(k string) (v string, ok bool) {
@@ -85,18 +76,16 @@ func (p *bwCtxValue) set(k, v string) {
 }
 
 func (p *bwCtxValue) setLocked(k, v string) {
-	if backwardInlineEnabled {
-		for i := 0; i < p.n; i++ {
-			if p.ks[i] == k {
-				p.vs[i] = v
-				return
-			}
-		}
-		if p.n < backwardInlineSlots {
-			p.ks[p.n], p.vs[p.n] = k, v
-			p.n++
+	for i := 0; i < p.n; i++ {
+		if p.ks[i] == k {
+			p.vs[i] = v
 			return
 		}
+	}
+	if p.n < backwardInlineSlots {
+		p.ks[p.n], p.vs[p.n] = k, v
+		p.n++
+		return
 	}
 	if p.kvs == nil {
 		p.kvs = make(map[string]string, 8)

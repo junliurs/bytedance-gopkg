@@ -80,9 +80,6 @@ func SetServerMetaInfoFromEntries(ctx context.Context, entries []Entry) context.
 	if !fillEntryNode(&r.forward, entries) {
 		return WithBackwardValuesToSend(ctx)
 	}
-	if !backwardInlineEnabled {
-		r.backward.kvs = make(map[string]string)
-	}
 	return r
 }
 
