@@ -95,6 +95,21 @@ func (p *bwCtxValue) setLocked(k, v string) {
 
 func (p *bwCtxValue) setMany(kvs []string) {
 	p.Lock()
+	// A response with many backward pairs overflows the inline slots in one
+	// batch. Reserve the spill map up front so it does not rehash through
+	// 8/16/32/64 buckets while the pairs are inserted.
+	if pairs := len(kvs) / 2; pairs > backwardInlineSlots {
+		overflow := pairs - backwardInlineSlots
+		if p.kvs == nil {
+			p.kvs = make(map[string]string, overflow)
+		} else if len(p.kvs) < overflow {
+			grown := make(map[string]string, len(p.kvs)+overflow)
+			for k, v := range p.kvs {
+				grown[k] = v
+			}
+			p.kvs = grown
+		}
+	}
 	for i := 0; i < len(kvs); i += 2 {
 		p.setLocked(kvs[i], kvs[i+1])
 	}
