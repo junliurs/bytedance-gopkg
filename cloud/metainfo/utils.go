@@ -136,6 +136,35 @@ func SaveMetaInfoToMap(ctx context.Context, m map[string]string) {
 	}
 }
 
+// RangeForward calls f for each metainfo kv that is forwarded to the next
+// service, with the same keys and order as SaveMetaInfoToMap: transient values
+// under PrefixTransient, then persistent values under PrefixPersistent.
+// Transient-upstream values are dropped, matching TransferForward. It lets the
+// caller build the transport header batch without an intermediate map.
+func RangeForward(ctx context.Context, f func(k, v string) bool) {
+	if ctx == nil || f == nil {
+		return
+	}
+	ctx = TransferForward(ctx)
+	if n := getNode(ctx); n != nil {
+		for _, kv := range n.stale {
+			if !f(PrefixTransient+kv.key, kv.val) {
+				return
+			}
+		}
+		for _, kv := range n.transient {
+			if !f(PrefixTransient+kv.key, kv.val) {
+				return
+			}
+		}
+		for _, kv := range n.persistent {
+			if !f(PrefixPersistent+kv.key, kv.val) {
+				return
+			}
+		}
+	}
+}
+
 // sliceToMap converts a kv slice to map.
 func sliceToMap(slice []kv, kvs kvstore) {
 	if len(slice) == 0 {
