@@ -176,9 +176,26 @@ func remove(kvs []kv, key string) (res []kv, removed bool) {
 
 func getNode(ctx context.Context) *node {
 	if ctx != nil {
+		// Aggregate request contexts expose the slot directly; every other
+		// context keeps the original chain lookup.
+		if fc, ok := ctx.(interface{ MetaInfoNodeValue() any }); ok {
+			if n, ok := fc.MetaInfoNodeValue().(*node); ok && n != nil {
+				return n
+			}
+		}
 		if val, ok := ctx.Value(ctxKey).(*node); ok {
 			return val
 		}
+	}
+	return nil
+}
+
+// NodeValue exposes the request-scoped metainfo node to the aggregate request
+// context. The node type stays private: the value is only handed back through
+// getNode, which type-asserts it.
+func NodeValue(ctx context.Context) any {
+	if n := getNode(ctx); n != nil {
+		return n
 	}
 	return nil
 }

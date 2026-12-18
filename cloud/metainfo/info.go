@@ -39,6 +39,12 @@ const (
 // It should be used before the context is passing from server to client.
 func TransferForward(ctx context.Context) context.Context {
 	if n := getNode(ctx); n != nil {
+		// With no transient or stale entries the forwarded node is identical
+		// to the current one (persistent only). Skipping the wrapper avoids a
+		// node and context allocation on the common persistent-only path.
+		if len(n.transient) == 0 && len(n.stale) == 0 {
+			return ctx
+		}
 		return withNode(ctx, n.transferForward())
 	}
 	return ctx

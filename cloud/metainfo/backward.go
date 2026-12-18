@@ -163,6 +163,14 @@ func HasBackwardValues(ctx context.Context) bool {
 	return ok
 }
 
+// HasBackwardValuesToSend reports whether the context carries the send-side
+// backward value store. Callers use it to skip formatting values that would be
+// discarded by SendBackwardValue. It performs no allocation.
+func HasBackwardValuesToSend(ctx context.Context) bool {
+	_, ok := ctx.Value(bwCtxKeySend).(*bwCtxValue)
+	return ok
+}
+
 // RecvBackwardValue gets a value associated with the given key that is set by
 // `SetBackwardValue` or `SetBackwardValues`.
 func RecvBackwardValue(ctx context.Context, key string) (val string, ok bool) {
