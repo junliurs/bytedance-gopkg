@@ -30,7 +30,7 @@ func TestEntryPartitionAndForward(t *testing.T) {
 	defer func() { metaSinglePass = original }()
 	parent, cancel := context.WithCancelCause(context.WithValue(context.Background(), "method", "older"))
 	defer cancel(nil)
-	for _, count := range []int{0, 1, 35, 64, 65} {
+	for _, count := range []int{0, 1, 35, 64, 65, 128, 129} {
 		for _, mixed := range []bool{false, true} {
 			entries := testEntries(count, mixed)
 			metaSinglePass = false

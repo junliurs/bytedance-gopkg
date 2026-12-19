@@ -101,7 +101,7 @@ func (c *serverEntryContext) Value(key interface{}) interface{} {
 }
 
 func fillEntryNode(nd *node, entries []Entry) bool {
-	if metaSinglePass && len(entries) > 0 && len(entries) <= 64 {
+	if metaSinglePass && len(entries) > 0 && len(entries) <= 128 {
 		return fillBoundedEntryNode(nd, entries)
 	}
 	var np, nt, ns int
@@ -151,7 +151,7 @@ func fillEntryNode(nd *node, entries []Entry) bool {
 // categories store only indices until the partition boundaries are known.
 // Preserve input order within each category, including empty/unknown handling.
 func fillBoundedEntryNode(nd *node, entries []Entry) bool {
-	var pending [64]uint8
+	var pending [128]uint8
 	var buf []kv
 	var np, nt, ns int
 	for i := range entries {
