@@ -3,6 +3,7 @@ package metainfo
 import (
 	"context"
 	"errors"
+	"reflect"
 	"sync"
 	"testing"
 )
@@ -61,6 +62,88 @@ func TestServerEntryContext(t *testing.T) {
 }
 
 var serverCtxSink context.Context
+
+func TestPrepareServerMetaSinkMatchesEntryPath(t *testing.T) {
+	parent, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	outCtx, sink, ok := PrepareServerMeta(parent, 1, 2, 1)
+	if !ok || outCtx == nil {
+		t.Fatal("prepare failed")
+	}
+	sink.SetPersistent(0, "p", "pv")
+	sink.SetTransient(0, "t0", "tv0")
+	sink.SetTransient(1, "t1", "tv1")
+	sink.SetStale(0, "s", "sv")
+	want := SetServerMetaInfoFromEntries(parent, []Entry{
+		{Key: "p", Value: "pv", Category: CategoryPersistent},
+		{Key: "t0", Value: "tv0", Category: CategoryTransient},
+		{Key: "t1", Value: "tv1", Category: CategoryTransient},
+		{Key: "s", Value: "sv", Category: CategoryStale},
+	})
+	if !reflect.DeepEqual(GetAllValues(outCtx), GetAllValues(want)) {
+		t.Fatalf("all values = %v, want %v", GetAllValues(outCtx), GetAllValues(want))
+	}
+	if !reflect.DeepEqual(GetAllPersistentValues(outCtx), GetAllPersistentValues(want)) {
+		t.Fatalf("persistent values = %v, want %v", GetAllPersistentValues(outCtx), GetAllPersistentValues(want))
+	}
+	if NodeValue(outCtx) == nil {
+		t.Fatal("sink context has no node")
+	}
+	if !SendBackwardValue(outCtx, "bk", "bv") {
+		t.Fatal("backward store missing")
+	}
+	if v, ok := GetBackwardValueToSend(outCtx, "bk"); !ok || v != "bv" {
+		t.Fatalf("backward value = %q, %v", v, ok)
+	}
+	cause := errors.New("done")
+	cancel(cause)
+	if outCtx.Done() != parent.Done() || context.Cause(outCtx) != cause {
+		t.Fatal("lost cancellation")
+	}
+}
+
+func TestPrepareServerMetaRejectsInvalidAndFallbackPaths(t *testing.T) {
+	parent := context.Background()
+	for _, tc := range []struct{ np, nt, ns int }{
+		{0, 0, 0},
+		{-1, 2, 0},
+		{1, -1, 1},
+		{0, 0, -1},
+	} {
+		if ctx, _, ok := PrepareServerMeta(parent, tc.np, tc.nt, tc.ns); ok || ctx != nil {
+			t.Fatalf("PrepareServerMeta(%d,%d,%d) = %v, %v", tc.np, tc.nt, tc.ns, ctx, ok)
+		}
+	}
+	if ctx, _, ok := PrepareServerMeta(nil, 1, 0, 0); ok || ctx != nil {
+		t.Fatal("nil ctx accepted")
+	}
+	if _, _, ok := PrepareServerMeta(WithPersistentValue(parent, "old", "v"), 1, 0, 0); ok {
+		t.Fatal("existing node accepted")
+	}
+	if _, _, ok := PrepareServerMeta(WithBackwardValuesToSend(parent), 1, 0, 0); ok {
+		t.Fatal("existing backward store accepted")
+	}
+}
+
+func TestSendBackwardValueIfEnabledSkipsFormatting(t *testing.T) {
+	called := 0
+	if ok := SendBackwardValueIfEnabled(context.Background(), "k", func() string {
+		called++
+		return "v"
+	}); ok || called != 0 {
+		t.Fatalf("disabled store: ok=%v called=%d", ok, called)
+	}
+	ctx := WithBackwardValuesToSend(context.Background())
+	if ok := SendBackwardValueIfEnabled(ctx, "k", func() string {
+		called++
+		return "v"
+	}); !ok || called != 1 {
+		t.Fatalf("enabled store: ok=%v called=%d", ok, called)
+	}
+	if v, ok := GetBackwardValueToSend(ctx, "k"); !ok || v != "v" {
+		t.Fatalf("backward value = %q, %v", v, ok)
+	}
+}
 
 func BenchmarkServerEntryContext(b *testing.B) {
 	entries := []Entry{{"p", "v", CategoryPersistent}, {"t", "u", CategoryTransient}, {"s", "w", CategoryStale}}

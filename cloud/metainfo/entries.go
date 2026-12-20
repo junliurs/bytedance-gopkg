@@ -108,8 +108,11 @@ func (w *ServerMetaSink) SetStale(i int, key, val string) {
 // node, an existing backward store, or an empty request); callers then fall
 // back to SetServerMetaInfoFromEntries.
 func PrepareServerMeta(ctx context.Context, np, nt, ns int) (context.Context, ServerMetaSink, bool) {
+	if ctx == nil || np < 0 || nt < 0 || ns < 0 {
+		return nil, ServerMetaSink{}, false
+	}
 	total := np + nt + ns
-	if ctx == nil || total <= 0 {
+	if total <= 0 || total < np || total < nt || total < ns {
 		return nil, ServerMetaSink{}, false
 	}
 	if old, ok := ctx.Value(ctxKey).(*node); ok && old != nil && old.size() > 0 {
