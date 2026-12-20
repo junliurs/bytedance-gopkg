@@ -121,14 +121,62 @@ func PrepareServerMeta(ctx context.Context, np, nt, ns int) (context.Context, Se
 	if _, exists := ctx.Value(bwCtxKeySend).(*bwCtxValue); exists {
 		return nil, ServerMetaSink{}, false
 	}
-	kvs := make([]kv, total)
+	var r *serverEntryContext
+	var kvs []kv
+	switch {
+	case total <= 7:
+		b := new(serverEntryBox7)
+		r = &b.ctx
+		kvs = b.kvs[:total]
+	case total <= 15:
+		b := new(serverEntryBox15)
+		r = &b.ctx
+		kvs = b.kvs[:total]
+	case total <= 23:
+		b := new(serverEntryBox23)
+		r = &b.ctx
+		kvs = b.kvs[:total]
+	case total <= 31:
+		b := new(serverEntryBox31)
+		r = &b.ctx
+		kvs = b.kvs[:total]
+	case total <= 39:
+		b := new(serverEntryBox39)
+		r = &b.ctx
+		kvs = b.kvs[:total]
+	case total <= 47:
+		b := new(serverEntryBox47)
+		r = &b.ctx
+		kvs = b.kvs[:total]
+	case total <= 55:
+		b := new(serverEntryBox55)
+		r = &b.ctx
+		kvs = b.kvs[:total]
+	case total <= 63:
+		b := new(serverEntryBox63)
+		r = &b.ctx
+		kvs = b.kvs[:total]
+	case total <= 75:
+		b := new(serverEntryBox75)
+		r = &b.ctx
+		kvs = b.kvs[:total]
+	case total <= 87:
+		b := new(serverEntryBox87)
+		r = &b.ctx
+		kvs = b.kvs[:total]
+	case total <= 99:
+		b := new(serverEntryBox99)
+		r = &b.ctx
+		kvs = b.kvs[:total]
+	default:
+		kvs = make([]kv, total)
+		r = new(serverEntryContext)
+	}
 	p := kvs[:np:np]
 	t := kvs[np : np+nt : np+nt]
 	s := kvs[np+nt : total : total]
-	r := &serverEntryContext{
-		Context: ctx,
-		forward: node{persistent: p, transient: t, stale: s},
-	}
+	r.Context = ctx
+	r.forward = node{persistent: p, transient: t, stale: s}
 	return r, ServerMetaSink{p: p, t: t, s: s}, true
 }
 
@@ -137,6 +185,55 @@ type serverEntryContext struct {
 	forward  node
 	backward bwCtxValue
 }
+
+// Inline-backed storage boxes keep PrepareServerMeta requests up to 99 entries
+// to a single heap allocation while aligning each box with a Go size class.
+type (
+	serverEntryBox7 struct {
+		ctx serverEntryContext
+		kvs [7]kv
+	}
+	serverEntryBox15 struct {
+		ctx serverEntryContext
+		kvs [15]kv
+	}
+	serverEntryBox23 struct {
+		ctx serverEntryContext
+		kvs [23]kv
+	}
+	serverEntryBox31 struct {
+		ctx serverEntryContext
+		kvs [31]kv
+	}
+	serverEntryBox39 struct {
+		ctx serverEntryContext
+		kvs [39]kv
+	}
+	serverEntryBox47 struct {
+		ctx serverEntryContext
+		kvs [47]kv
+	}
+	serverEntryBox55 struct {
+		ctx serverEntryContext
+		kvs [55]kv
+	}
+	serverEntryBox63 struct {
+		ctx serverEntryContext
+		kvs [63]kv
+	}
+	serverEntryBox75 struct {
+		ctx serverEntryContext
+		kvs [75]kv
+	}
+	serverEntryBox87 struct {
+		ctx serverEntryContext
+		kvs [87]kv
+	}
+	serverEntryBox99 struct {
+		ctx serverEntryContext
+		kvs [99]kv
+	}
+)
 
 func (c *serverEntryContext) Value(key interface{}) interface{} {
 	switch key {

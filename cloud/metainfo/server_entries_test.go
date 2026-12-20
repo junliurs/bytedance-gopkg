@@ -3,9 +3,11 @@ package metainfo
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"sync"
 	"testing"
+	"unsafe"
 )
 
 func TestServerEntryContext(t *testing.T) {
@@ -162,5 +164,110 @@ func BenchmarkServerEntryContext(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestPrepareServerMetaBoxBuckets(t *testing.T) {
+	parent := context.Background()
+	for _, total := range []int{1, 7, 8, 15, 16, 23, 24, 31, 32, 39, 40, 47, 48, 55, 56, 63, 64, 75, 76, 87, 88, 99, 100, 128} {
+		np := total / 3
+		nt := total / 3
+		ns := total - np - nt
+		outCtx, sink, ok := PrepareServerMeta(parent, np, nt, ns)
+		if !ok || outCtx == nil {
+			t.Fatalf("PrepareServerMeta(%d,%d,%d) failed", np, nt, ns)
+		}
+		if _, isBox := outCtx.(*serverEntryContext); !isBox {
+			t.Fatalf("total=%d got %T, want *serverEntryContext", total, outCtx)
+		}
+		entries := make([]Entry, 0, total)
+		for i := 0; i < np; i++ {
+			k, v := fmt.Sprintf("pk%d", i), fmt.Sprintf("pv%d", i)
+			sink.SetPersistent(i, k, v)
+			entries = append(entries, Entry{Key: k, Value: v, Category: CategoryPersistent})
+		}
+		for i := 0; i < nt; i++ {
+			k, v := fmt.Sprintf("tk%d", i), fmt.Sprintf("tv%d", i)
+			sink.SetTransient(i, k, v)
+			entries = append(entries, Entry{Key: k, Value: v, Category: CategoryTransient})
+		}
+		for i := 0; i < ns; i++ {
+			k, v := fmt.Sprintf("sk%d", i), fmt.Sprintf("sv%d", i)
+			sink.SetStale(i, k, v)
+			entries = append(entries, Entry{Key: k, Value: v, Category: CategoryStale})
+		}
+		want := SetServerMetaInfoFromEntries(parent, entries)
+		if !reflect.DeepEqual(GetAllValues(outCtx), GetAllValues(want)) {
+			t.Fatalf("total=%d all values mismatch", total)
+		}
+		if !reflect.DeepEqual(GetAllPersistentValues(outCtx), GetAllPersistentValues(want)) {
+			t.Fatalf("total=%d persistent values mismatch", total)
+		}
+		if NodeValue(outCtx) == nil {
+			t.Fatalf("total=%d NodeValue nil", total)
+		}
+		if !SendBackwardValue(outCtx, "bk", "bv") {
+			t.Fatalf("total=%d backward store missing", total)
+		}
+		if v, ok := GetBackwardValueToSend(outCtx, "bk"); !ok || v != "bv" {
+			t.Fatalf("total=%d backward value = %q, %v", total, v, ok)
+		}
+		wantAllocs := float64(1)
+		if total > 99 {
+			wantAllocs = 2
+		}
+		gotAllocs := testing.AllocsPerRun(20, func() {
+			ctx, _, prepOK := PrepareServerMeta(parent, np, nt, ns)
+			if !prepOK {
+				t.Fatal("prepare failed")
+			}
+			serverCtxSink = ctx
+		})
+		if gotAllocs != wantAllocs {
+			t.Fatalf("total=%d allocs = %v, want %v", total, gotAllocs, wantAllocs)
+		}
+	}
+}
+
+func TestPrepareServerMetaBoxSizeClasses(t *testing.T) {
+	if unsafe.Sizeof(uintptr(0)) != 8 {
+		t.Skip("size class bounds assume 64-bit pointers")
+	}
+	cases := []struct {
+		name      string
+		size      uintptr
+		sizeClass uintptr
+	}{
+		{"box7", unsafe.Sizeof(serverEntryBox7{}), 512},
+		{"box15", unsafe.Sizeof(serverEntryBox15{}), 768},
+		{"box23", unsafe.Sizeof(serverEntryBox23{}), 1024},
+		{"box31", unsafe.Sizeof(serverEntryBox31{}), 1280},
+		{"box39", unsafe.Sizeof(serverEntryBox39{}), 1536},
+		{"box47", unsafe.Sizeof(serverEntryBox47{}), 1792},
+		{"box55", unsafe.Sizeof(serverEntryBox55{}), 2048},
+		{"box63", unsafe.Sizeof(serverEntryBox63{}), 2304},
+		{"box75", unsafe.Sizeof(serverEntryBox75{}), 2688},
+		{"box87", unsafe.Sizeof(serverEntryBox87{}), 3072},
+		{"box99", unsafe.Sizeof(serverEntryBox99{}), 3456},
+	}
+	for _, tc := range cases {
+		if tc.size > tc.sizeClass {
+			t.Fatalf("%s size = %d > Go size class %d", tc.name, tc.size, tc.sizeClass)
+		}
+	}
+}
+
+func BenchmarkPrepareServerMeta_80(b *testing.B) {
+	parent := context.Background()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		outCtx, sink, ok := PrepareServerMeta(parent, 30, 30, 20)
+		if !ok {
+			b.Fatal("prepare failed")
+		}
+		sink.SetPersistent(0, "k", "v")
+		sink.SetTransient(0, "t", "u")
+		sink.SetStale(0, "s", "w")
+		serverCtxSink = outCtx
 	}
 }
