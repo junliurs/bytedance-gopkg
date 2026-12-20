@@ -227,6 +227,18 @@ func SendBackwardValue(ctx context.Context, key, val string) (ok bool) {
 	return
 }
 
+// SendBackwardValueIfEnabled looks up the send-side store once and calls fn
+// only when the store exists. Callers use it to skip value formatting (for
+// example clock reads and decimal conversions) when no backward values can be
+// sent.
+func SendBackwardValueIfEnabled(ctx context.Context, key string, fn func() string) (ok bool) {
+	if p, ok := ctx.Value(bwCtxKeySend).(*bwCtxValue); ok {
+		p.set(key, fn())
+		return true
+	}
+	return
+}
+
 // SendBackwardValues is the batched version of `SendBackwardValue`.
 func SendBackwardValues(ctx context.Context, kvs ...string) (ok bool) {
 	if l := len(kvs); l > 0 && l%2 == 0 {

@@ -83,6 +83,52 @@ func SetServerMetaInfoFromEntries(ctx context.Context, entries []Entry) context.
 	return r
 }
 
+// ServerMetaSink writes classified metainfo entries straight into the
+// preallocated server entry node. It is returned by value from
+// PrepareServerMeta and is only valid for that request.
+type ServerMetaSink struct {
+	p, t, s []kv
+}
+
+func (w *ServerMetaSink) SetPersistent(i int, key, val string) {
+	w.p[i] = kv{key: key, val: val}
+}
+
+func (w *ServerMetaSink) SetTransient(i int, key, val string) {
+	w.t[i] = kv{key: key, val: val}
+}
+
+func (w *ServerMetaSink) SetStale(i int, key, val string) {
+	w.s[i] = kv{key: key, val: val}
+}
+
+// PrepareServerMeta preallocates the server entry node and returns a sink that
+// writes each classified key/value into its final position. It reports false on
+// the rare paths that need the generic merge semantics (an existing non-empty
+// node, an existing backward store, or an empty request); callers then fall
+// back to SetServerMetaInfoFromEntries.
+func PrepareServerMeta(ctx context.Context, np, nt, ns int) (context.Context, ServerMetaSink, bool) {
+	total := np + nt + ns
+	if ctx == nil || total <= 0 {
+		return nil, ServerMetaSink{}, false
+	}
+	if old, ok := ctx.Value(ctxKey).(*node); ok && old != nil && old.size() > 0 {
+		return nil, ServerMetaSink{}, false
+	}
+	if _, exists := ctx.Value(bwCtxKeySend).(*bwCtxValue); exists {
+		return nil, ServerMetaSink{}, false
+	}
+	kvs := make([]kv, total)
+	p := kvs[:np:np]
+	t := kvs[np : np+nt : np+nt]
+	s := kvs[np+nt : total : total]
+	r := &serverEntryContext{
+		Context: ctx,
+		forward: node{persistent: p, transient: t, stale: s},
+	}
+	return r, ServerMetaSink{p: p, t: t, s: s}, true
+}
+
 type serverEntryContext struct {
 	context.Context
 	forward  node
@@ -105,7 +151,8 @@ func fillEntryNode(nd *node, entries []Entry) bool {
 		return fillBoundedEntryNode(nd, entries)
 	}
 	var np, nt, ns int
-	for _, e := range entries {
+	for i := range entries {
+		e := &entries[i]
 		if len(e.Key) == 0 || len(e.Value) == 0 {
 			continue
 		}
@@ -122,25 +169,25 @@ func fillEntryNode(nd *node, entries []Entry) bool {
 		return false
 	}
 	buf := make([]kv, np+nt+ns)
-	*nd = node{
-		persistent: buf[:np:np],
-		transient:  buf[np : np+nt : np+nt],
-		stale:      buf[np+nt:],
-	}
+	p := buf[:np:np]
+	t := buf[np : np+nt : np+nt]
+	s := buf[np+nt:]
+	*nd = node{persistent: p, transient: t, stale: s}
 	pi, ti, si := 0, 0, 0
-	for _, e := range entries {
+	for i := range entries {
+		e := &entries[i]
 		if len(e.Key) == 0 || len(e.Value) == 0 {
 			continue
 		}
 		switch e.Category {
 		case CategoryTransient:
-			nd.transient[ti] = kv{key: e.Key, val: e.Value}
+			t[ti] = kv{key: e.Key, val: e.Value}
 			ti++
 		case CategoryStale:
-			nd.stale[si] = kv{key: e.Key, val: e.Value}
+			s[si] = kv{key: e.Key, val: e.Value}
 			si++
 		default:
-			nd.persistent[pi] = kv{key: e.Key, val: e.Value}
+			p[pi] = kv{key: e.Key, val: e.Value}
 			pi++
 		}
 	}
