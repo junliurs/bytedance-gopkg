@@ -12,6 +12,9 @@ const (
 	cacheFlagMapSet  uint32 = 1 << 0
 	cacheFlagJSONSet uint32 = 1 << 1
 	cacheFlagAnySet  uint32 = 1 << 2
+
+	rawFlagPersistent uint8 = 1 << 0
+	rawFlagTransient  uint8 = 1 << 1
 )
 
 // nodeCache is the request-scoped forward-snapshot cache. One node is shared
@@ -81,8 +84,8 @@ func (n *node) installCache(c *nodeCache) *ForwardMetaSnapshot {
 		if snap := existing.loadSnap(); snap != nil {
 			return snap
 		}
-		if (len(c.snapVal.rawPersistent) > 0 || len(c.snapVal.rawTransient) > 0) && c.snapVal.entries == nil {
-			return existing.casRawSnap(c.snapVal.rawPersistent, c.snapVal.rawTransient, n)
+		if c.snapVal.rawFlags != 0 && c.snapVal.entries == nil {
+			return existing.casRawSnap(c.snapVal.rawFlags, n)
 		}
 		return existing.casSnap(c.snapVal.entries, n)
 	}
@@ -100,8 +103,8 @@ func (c *nodeCache) casSnap(entries []Entry, source *node) *ForwardMetaSnapshot 
 	return c.loadSnap()
 }
 
-func (c *nodeCache) casRawSnap(rawP, rawT []ForwardRawKV, source *node) *ForwardMetaSnapshot {
-	snap := &ForwardMetaSnapshot{source: source, rawPersistent: rawP, rawTransient: rawT}
+func (c *nodeCache) casRawSnap(rawFlags uint8, source *node) *ForwardMetaSnapshot {
+	snap := &ForwardMetaSnapshot{source: source, rawFlags: rawFlags}
 	if atomic.CompareAndSwapPointer(&c.snap, nil, unsafe.Pointer(snap)) {
 		return snap
 	}
@@ -110,12 +113,13 @@ func (c *nodeCache) casRawSnap(rawP, rawT []ForwardRawKV, source *node) *Forward
 
 // ForwardMetaSnapshot is the immutable, deduped forward view of one metainfo
 // node. It is request/attempt scoped and must not be shared across requests.
+// Raw persistent/transient views are recovered from immutable source slices via
+// rawFlags so nodeCache stays compact (<= 160 B) even with split slot mutexes.
 type ForwardMetaSnapshot struct {
-	source        *node
-	entries       []Entry
-	rawPersistent []ForwardRawKV
-	rawTransient  []ForwardRawKV
-	lazyEntries   unsafe.Pointer // *[]Entry
+	source      *node
+	entries     []Entry
+	lazyEntries unsafe.Pointer // *[]Entry
+	rawFlags    uint8
 }
 
 func transientPairsDeduped(kvs []kv) bool {
@@ -167,11 +171,16 @@ func SnapshotForward(ctx context.Context) (context.Context, *ForwardMetaSnapshot
 	if (len(n.persistent) == 0 || deduped) &&
 		transientPairsDeduped(n.transient) &&
 		(len(n.persistent) > 0 || len(n.transient) > 0) {
-		rawP := asForwardRawKV(n.persistent)
-		rawT := asForwardRawKV(n.transient)
+		var rawFlags uint8
+		if len(n.persistent) > 0 {
+			rawFlags |= rawFlagPersistent
+		}
+		if len(n.transient) > 0 {
+			rawFlags |= rawFlagTransient
+		}
 		c := &nodeCache{
 			persistentDeduped: deduped,
-			snapVal:           ForwardMetaSnapshot{source: n, rawPersistent: rawP, rawTransient: rawT},
+			snapVal:           ForwardMetaSnapshot{source: n, rawFlags: rawFlags},
 		}
 		c.snap = unsafe.Pointer(&c.snapVal)
 		return ctx, n.installCache(c)
@@ -269,10 +278,10 @@ func SnapshotForward(ctx context.Context) (context.Context, *ForwardMetaSnapshot
 // entries, including after lazy Entries() materialization populates lazyEntries.
 // Returns nil when eager entries are already populated or no raw entries exist.
 func (s *ForwardMetaSnapshot) RawPersistent() []ForwardRawKV {
-	if s == nil || s.entries != nil || len(s.rawTransient) != 0 || len(s.rawPersistent) == 0 {
+	if s == nil || s.entries != nil || s.source == nil || s.rawFlags != rawFlagPersistent {
 		return nil
 	}
-	return s.rawPersistent
+	return asForwardRawKV(s.source.persistent)
 }
 
 // RawForward returns the unprefixed, already deduplicated persistent and
@@ -280,10 +289,16 @@ func (s *ForwardMetaSnapshot) RawPersistent() []ForwardRawKV {
 // (with at most 8 unique transient entries). Returns (nil, nil) when eager
 // entries are already populated or no raw entries exist.
 func (s *ForwardMetaSnapshot) RawForward() (persistent, transient []ForwardRawKV) {
-	if s == nil || s.entries != nil || (len(s.rawPersistent) == 0 && len(s.rawTransient) == 0) {
+	if s == nil || s.entries != nil || s.source == nil || s.rawFlags == 0 {
 		return nil, nil
 	}
-	return s.rawPersistent, s.rawTransient
+	if s.rawFlags&rawFlagPersistent != 0 {
+		persistent = asForwardRawKV(s.source.persistent)
+	}
+	if s.rawFlags&rawFlagTransient != 0 {
+		transient = asForwardRawKV(s.source.transient)
+	}
+	return persistent, transient
 }
 
 // RawTransient returns the unprefixed, already deduplicated transient pairs
@@ -291,10 +306,10 @@ func (s *ForwardMetaSnapshot) RawForward() (persistent, transient []ForwardRawKV
 // unique transient entries. Returns nil when eager entries are already
 // populated or no raw transient entries exist.
 func (s *ForwardMetaSnapshot) RawTransient() []ForwardRawKV {
-	if s == nil || s.entries != nil || len(s.rawTransient) == 0 {
+	if s == nil || s.entries != nil || s.source == nil || s.rawFlags&rawFlagTransient == 0 {
 		return nil
 	}
-	return s.rawTransient
+	return asForwardRawKV(s.source.transient)
 }
 
 // Entries returns the prefixed, deduped forward entries. The slice is owned by
@@ -303,14 +318,14 @@ func (s *ForwardMetaSnapshot) Entries() []Entry {
 	if s == nil {
 		return nil
 	}
-	if s.entries != nil || (len(s.rawPersistent) == 0 && len(s.rawTransient) == 0) {
+	if s.entries != nil || s.source == nil || s.rawFlags == 0 {
 		return s.entries
 	}
 	if p := (*[]Entry)(atomic.LoadPointer(&s.lazyEntries)); p != nil {
 		return *p
 	}
-	rawP := s.rawPersistent
-	rawT := s.rawTransient
+	rawP := asForwardRawKV(s.source.persistent)
+	rawT := asForwardRawKV(s.source.transient)
 	entries := make([]Entry, len(rawT)+len(rawP))
 	var keyBytes int
 	for i := range rawT {
@@ -358,7 +373,10 @@ func (s *ForwardMetaSnapshot) Len() int {
 	if s.entries != nil {
 		return len(s.entries)
 	}
-	return len(s.rawPersistent) + len(s.rawTransient)
+	if s.source == nil || s.rawFlags == 0 {
+		return 0
+	}
+	return len(s.source.persistent) + len(s.source.transient)
 }
 
 // Map returns a fresh prefixed map for consumers that need a mutable map. The
