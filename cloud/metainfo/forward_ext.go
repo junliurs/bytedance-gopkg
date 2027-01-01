@@ -180,6 +180,8 @@ func UnwrapFrameworkContext(ctx context.Context, expectedForwardKey string) (con
 	switch c := ctx.(type) {
 	case *serverEntryContext:
 		return c.Context, true
+	case *bwInlineSendCtx:
+		return c.Context, true
 	case *forwardStringContext:
 		if c.key == expectedForwardKey {
 			return c.Context, true

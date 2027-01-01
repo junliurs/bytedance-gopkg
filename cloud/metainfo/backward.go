@@ -96,6 +96,8 @@ func RecvBackwardValue(ctx context.Context, key string) (val string, ok bool) {
 		val, ok = p.get(key)
 	case *bwInlineCtxValue:
 		val, ok = p.get(key)
+	case *bwInlineRecvValue:
+		val, ok = p.get(key)
 	}
 	return
 }
@@ -106,6 +108,8 @@ func RecvAllBackwardValues(ctx context.Context) (m map[string]string) {
 	case *bwCtxValue:
 		return p.getAll()
 	case *bwInlineCtxValue:
+		return p.getAll()
+	case *bwInlineRecvValue:
 		return p.getAll()
 	}
 	return
@@ -118,6 +122,9 @@ func SetBackwardValue(ctx context.Context, key, val string) (ok bool) {
 		p.set(key, val)
 		return true
 	case *bwInlineCtxValue:
+		p.set(key, val)
+		return true
+	case *bwInlineRecvValue:
 		p.set(key, val)
 		return true
 	}
@@ -134,6 +141,9 @@ func SetBackwardValues(ctx context.Context, kvs ...string) (ok bool) {
 		case *bwInlineCtxValue:
 			p.setMany(kvs)
 			return true
+		case *bwInlineRecvValue:
+			p.setMany(kvs)
+			return true
 		}
 	}
 	return
@@ -147,6 +157,9 @@ func SetBackwardValuesFromMap(ctx context.Context, kvs map[string]string) (ok bo
 			p.setMap(kvs)
 			return true
 		case *bwInlineCtxValue:
+			p.setMap(kvs)
+			return true
+		case *bwInlineRecvValue:
 			p.setMap(kvs)
 			return true
 		}

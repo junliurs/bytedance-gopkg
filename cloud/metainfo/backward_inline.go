@@ -19,11 +19,14 @@ import (
 	"sync"
 )
 
-const backwardInlineSlots = 4
+const (
+	backwardInlineSlots = 4
+	bwRecvInlineSlots   = 8
+)
 
-// bwInlineCtxValue backs inline backward value stores (WithBackwardValuesInline,
-// WithBackwardValuesToSendInline, serverEntryContext, and backwardAttempt),
-// keeping up to four entries inline before overflowing to kvs.
+// bwInlineCtxValue backs compact 4-slot inline backward value stores
+// (WithBackwardValuesToSendInline and serverEntryContext) so serverEntryBox
+// structs stay aligned with their Go size classes.
 type bwInlineCtxValue struct {
 	sync.Mutex
 	kvs map[string]string
@@ -32,9 +35,43 @@ type bwInlineCtxValue struct {
 	vs  [backwardInlineSlots]string
 }
 
+// bwInlineRecvValue backs 8-slot client receive stores (WithBackwardValuesInline
+// and backwardAttempt) so typical MeshLib response headers stay off the heap.
+type bwInlineRecvValue struct {
+	sync.Mutex
+	kvs map[string]string
+	n   int
+	ks  [bwRecvInlineSlots]string
+	vs  [bwRecvInlineSlots]string
+}
+
+type bwInlineRecvCtx struct {
+	context.Context
+	val bwInlineRecvValue
+}
+
+func (c *bwInlineRecvCtx) Value(key any) any {
+	if key == bwCtxKeyRecv {
+		return &c.val
+	}
+	return c.Context.Value(key)
+}
+
+type bwInlineSendCtx struct {
+	context.Context
+	val bwInlineCtxValue
+}
+
+func (c *bwInlineSendCtx) Value(key any) any {
+	if key == bwCtxKeySend {
+		return &c.val
+	}
+	return c.Context.Value(key)
+}
+
 func hasBackwardStore(v any) bool {
 	switch v.(type) {
-	case *bwCtxValue, *bwInlineCtxValue:
+	case *bwCtxValue, *bwInlineCtxValue, *bwInlineRecvValue:
 		return true
 	}
 	return false
@@ -82,7 +119,7 @@ func (p *bwCtxValue) rlock()   { p.RLock() }
 func (p *bwCtxValue) unlock()  { p.Unlock() }
 func (p *bwCtxValue) runlock() { p.RUnlock() }
 
-func (p *bwCtxValue) snapshotLocked() (n int, ks [backwardInlineSlots]string, vs [backwardInlineSlots]string, kvs map[string]string) {
+func (p *bwCtxValue) snapshotLocked() (n int, ks [bwRecvInlineSlots]string, vs [bwRecvInlineSlots]string, kvs map[string]string) {
 	if cnt := len(p.kvs); cnt > 0 {
 		kvs = make(map[string]string, cnt)
 		for k, v := range p.kvs {
@@ -97,8 +134,10 @@ func (p *bwInlineCtxValue) rlock()   { p.Lock() }
 func (p *bwInlineCtxValue) unlock()  { p.Unlock() }
 func (p *bwInlineCtxValue) runlock() { p.Unlock() }
 
-func (p *bwInlineCtxValue) snapshotLocked() (n int, ks [backwardInlineSlots]string, vs [backwardInlineSlots]string, kvs map[string]string) {
-	n, ks, vs = p.n, p.ks, p.vs
+func (p *bwInlineCtxValue) snapshotLocked() (n int, ks [bwRecvInlineSlots]string, vs [bwRecvInlineSlots]string, kvs map[string]string) {
+	n = p.n
+	copy(ks[:], p.ks[:n])
+	copy(vs[:], p.vs[:n])
 	if cnt := len(p.kvs); cnt > 0 {
 		kvs = make(map[string]string, cnt)
 		for k, v := range p.kvs {
@@ -155,7 +194,7 @@ func (p *bwInlineCtxValue) setLocked(k, v string) {
 	// writes in kvs so they cannot shadow or duplicate existing map entries.
 	// Note: len(p.kvs) == 0 still lets reserveMapLocked preallocate an empty
 	// overflow map before filling the 4 inline slots.
-	if p.n < backwardInlineSlots && (p.n > 0 || len(p.kvs) == 0) {
+	if p.n < backwardInlineSlots && len(p.kvs) == 0 {
 		p.ks[p.n], p.vs[p.n] = k, v
 		p.n++
 		return
@@ -223,15 +262,118 @@ func (p *bwInlineCtxValue) rangeValues(fn func(k, v string) bool) {
 	}
 }
 
+func (p *bwInlineRecvValue) lock()    { p.Lock() }
+func (p *bwInlineRecvValue) rlock()   { p.Lock() }
+func (p *bwInlineRecvValue) unlock()  { p.Unlock() }
+func (p *bwInlineRecvValue) runlock() { p.Unlock() }
+
+func (p *bwInlineRecvValue) snapshotLocked() (n int, ks [bwRecvInlineSlots]string, vs [bwRecvInlineSlots]string, kvs map[string]string) {
+	n, ks, vs = p.n, p.ks, p.vs
+	if cnt := len(p.kvs); cnt > 0 {
+		kvs = make(map[string]string, cnt)
+		for k, v := range p.kvs {
+			kvs[k] = v
+		}
+	}
+	return
+}
+
+func (p *bwInlineRecvValue) get(k string) (v string, ok bool) {
+	p.Lock()
+	for i := 0; i < p.n; i++ {
+		if p.ks[i] == k {
+			v, ok = p.vs[i], true
+			p.Unlock()
+			return
+		}
+	}
+	v, ok = p.kvs[k]
+	p.Unlock()
+	return
+}
+
+func (p *bwInlineRecvValue) getAll() (m map[string]string) {
+	p.Lock()
+	cnt := p.n + len(p.kvs)
+	if cnt > 0 {
+		m = make(map[string]string, cnt)
+		for i := 0; i < p.n; i++ {
+			m[p.ks[i]] = p.vs[i]
+		}
+		for k, v := range p.kvs {
+			m[k] = v
+		}
+	}
+	p.Unlock()
+	return
+}
+
+func (p *bwInlineRecvValue) set(k, v string) {
+	p.Lock()
+	p.setLocked(k, v)
+	p.Unlock()
+}
+
+func (p *bwInlineRecvValue) setLocked(k, v string) {
+	for i := 0; i < p.n; i++ {
+		if p.ks[i] == k {
+			p.vs[i] = v
+			return
+		}
+	}
+	if p.n < bwRecvInlineSlots && len(p.kvs) == 0 {
+		p.ks[p.n], p.vs[p.n] = k, v
+		p.n++
+		return
+	}
+	if p.kvs == nil {
+		p.kvs = make(map[string]string, 8)
+	}
+	p.kvs[k] = v
+}
+
+func (p *bwInlineRecvValue) reserveMapLocked(extra int) {
+	if p.kvs != nil {
+		return
+	}
+	spill := p.n + extra - bwRecvInlineSlots
+	if spill <= 0 {
+		return
+	}
+	if spill <= 6 {
+		p.kvs = make(map[string]string)
+		return
+	}
+	p.kvs = make(map[string]string, spill+2)
+}
+
+func (p *bwInlineRecvValue) setMany(kvs []string) {
+	p.Lock()
+	p.reserveMapLocked(len(kvs) / 2)
+	for i := 0; i < len(kvs); i += 2 {
+		p.setLocked(kvs[i], kvs[i+1])
+	}
+	p.Unlock()
+}
+
+func (p *bwInlineRecvValue) setMap(kvs map[string]string) {
+	p.Lock()
+	p.reserveMapLocked(len(kvs))
+	for k, v := range kvs {
+		p.setLocked(k, v)
+	}
+	p.Unlock()
+}
+
 // WithBackwardValuesInline returns a new context whose receiver keeps up to
-// four values inline. Callers that fork an attempt per RPC on the Proxyless
+// eight values inline. Callers that fork an attempt per RPC on the Proxyless
 // path use it to avoid map copies; general callers should use
 // WithBackwardValues, which stays compact.
 func WithBackwardValuesInline(ctx context.Context) context.Context {
 	if hasBackwardStore(ctx.Value(bwCtxKeyRecv)) {
 		return ctx
 	}
-	return context.WithValue(ctx, bwCtxKeyRecv, &bwInlineCtxValue{})
+	return &bwInlineRecvCtx{Context: ctx}
 }
 
 // WithBackwardValuesToSendInline returns a new context whose send-side store
@@ -241,7 +383,7 @@ func WithBackwardValuesToSendInline(ctx context.Context) context.Context {
 	if hasBackwardStore(ctx.Value(bwCtxKeySend)) {
 		return ctx
 	}
-	return context.WithValue(ctx, bwCtxKeySend, &bwInlineCtxValue{})
+	return &bwInlineSendCtx{Context: ctx}
 }
 
 // HasBackwardValues reports whether the context has a backward-values

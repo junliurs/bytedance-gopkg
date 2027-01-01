@@ -68,8 +68,8 @@ func (n *node) installCache(c *nodeCache) *ForwardMetaSnapshot {
 		if snap := existing.loadSnap(); snap != nil {
 			return snap
 		}
-		if len(c.snapVal.rawPersistent) > 0 && c.snapVal.entries == nil {
-			return existing.casRawSnap(c.snapVal.rawPersistent, n)
+		if (len(c.snapVal.rawPersistent) > 0 || len(c.snapVal.rawTransient) > 0) && c.snapVal.entries == nil {
+			return existing.casRawSnap(c.snapVal.rawPersistent, c.snapVal.rawTransient, n)
 		}
 		return existing.casSnap(c.snapVal.entries, n)
 	}
@@ -87,8 +87,8 @@ func (c *nodeCache) casSnap(entries []Entry, source *node) *ForwardMetaSnapshot 
 	return c.loadSnap()
 }
 
-func (c *nodeCache) casRawSnap(raw []ForwardRawKV, source *node) *ForwardMetaSnapshot {
-	snap := &ForwardMetaSnapshot{source: source, rawPersistent: raw}
+func (c *nodeCache) casRawSnap(rawP, rawT []ForwardRawKV, source *node) *ForwardMetaSnapshot {
+	snap := &ForwardMetaSnapshot{source: source, rawPersistent: rawP, rawTransient: rawT}
 	if atomic.CompareAndSwapPointer(&c.snap, nil, unsafe.Pointer(snap)) {
 		return snap
 	}
@@ -101,7 +101,29 @@ type ForwardMetaSnapshot struct {
 	source        *node
 	entries       []Entry
 	rawPersistent []ForwardRawKV
+	rawTransient  []ForwardRawKV
 	lazyEntries   unsafe.Pointer // *[]Entry
+}
+
+func transientPairsDeduped(kvs []kv) bool {
+	n := len(kvs)
+	if n <= 1 {
+		return true
+	}
+	if n == 2 {
+		return kvs[0].key != kvs[1].key
+	}
+	if n > 8 {
+		return false
+	}
+	for i := 0; i < n; i++ {
+		for j := i + 1; j < n; j++ {
+			if kvs[i].key == kvs[j].key {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // SnapshotForward returns a forward snapshot of the metainfo in ctx. The
@@ -129,11 +151,14 @@ func SnapshotForward(ctx context.Context) (context.Context, *ForwardMetaSnapshot
 		}
 		deduped = c.persistentDeduped
 	}
-	if deduped && len(n.transient) == 0 && len(n.persistent) > 0 {
-		raw := asForwardRawKV(n.persistent)
+	if (len(n.persistent) == 0 || deduped) &&
+		transientPairsDeduped(n.transient) &&
+		(len(n.persistent) > 0 || len(n.transient) > 0) {
+		rawP := asForwardRawKV(n.persistent)
+		rawT := asForwardRawKV(n.transient)
 		c := &nodeCache{
-			persistentDeduped: true,
-			snapVal:           ForwardMetaSnapshot{source: n, rawPersistent: raw},
+			persistentDeduped: deduped,
+			snapVal:           ForwardMetaSnapshot{source: n, rawPersistent: rawP, rawTransient: rawT},
 		}
 		c.snap = unsafe.Pointer(&c.snapVal)
 		return ctx, n.installCache(c)
@@ -231,10 +256,32 @@ func SnapshotForward(ctx context.Context) (context.Context, *ForwardMetaSnapshot
 // entries, including after lazy Entries() materialization populates lazyEntries.
 // Returns nil when eager entries are already populated or no raw entries exist.
 func (s *ForwardMetaSnapshot) RawPersistent() []ForwardRawKV {
-	if s == nil || s.entries != nil || len(s.rawPersistent) == 0 {
+	if s == nil || s.entries != nil || len(s.rawTransient) != 0 || len(s.rawPersistent) == 0 {
 		return nil
 	}
 	return s.rawPersistent
+}
+
+// RawForward returns the unprefixed, already deduplicated persistent and
+// transient pairs when this snapshot is backed directly by raw node slices
+// (with at most 8 unique transient entries). Returns (nil, nil) when eager
+// entries are already populated or no raw entries exist.
+func (s *ForwardMetaSnapshot) RawForward() (persistent, transient []ForwardRawKV) {
+	if s == nil || s.entries != nil || (len(s.rawPersistent) == 0 && len(s.rawTransient) == 0) {
+		return nil, nil
+	}
+	return s.rawPersistent, s.rawTransient
+}
+
+// RawTransient returns the unprefixed, already deduplicated transient pairs
+// when this snapshot is backed directly by a deduped node with at most 8
+// unique transient entries. Returns nil when eager entries are already
+// populated or no raw transient entries exist.
+func (s *ForwardMetaSnapshot) RawTransient() []ForwardRawKV {
+	if s == nil || s.entries != nil || len(s.rawTransient) == 0 {
+		return nil
+	}
+	return s.rawTransient
 }
 
 // Entries returns the prefixed, deduped forward entries. The slice is owned by
@@ -243,30 +290,46 @@ func (s *ForwardMetaSnapshot) Entries() []Entry {
 	if s == nil {
 		return nil
 	}
-	if s.entries != nil || len(s.rawPersistent) == 0 {
+	if s.entries != nil || (len(s.rawPersistent) == 0 && len(s.rawTransient) == 0) {
 		return s.entries
 	}
 	if p := (*[]Entry)(atomic.LoadPointer(&s.lazyEntries)); p != nil {
 		return *p
 	}
-	raw := s.rawPersistent
-	entries := make([]Entry, len(raw))
+	rawP := s.rawPersistent
+	rawT := s.rawTransient
+	entries := make([]Entry, len(rawT)+len(rawP))
 	var keyBytes int
-	for i := range raw {
-		keyBytes += len(PrefixPersistent) + len(raw[i].Key)
+	for i := range rawT {
+		keyBytes += len(PrefixTransient) + len(rawT[i].Key)
+	}
+	for i := range rawP {
+		keyBytes += len(PrefixPersistent) + len(rawP[i].Key)
 	}
 	var sb strings.Builder
 	sb.Grow(keyBytes)
-	for i := range raw {
+	for i := range rawT {
+		sb.WriteString(PrefixTransient)
+		sb.WriteString(rawT[i].Key)
+	}
+	for i := range rawP {
 		sb.WriteString(PrefixPersistent)
-		sb.WriteString(raw[i].Key)
+		sb.WriteString(rawP[i].Key)
 	}
 	all := sb.String()
 	off := 0
-	for i := range raw {
-		n := len(PrefixPersistent) + len(raw[i].Key)
-		entries[i] = Entry{Key: all[off : off+n], Value: raw[i].Value, Category: CategoryPersistent}
+	idx := 0
+	for i := range rawT {
+		n := len(PrefixTransient) + len(rawT[i].Key)
+		entries[idx] = Entry{Key: all[off : off+n], Value: rawT[i].Value, Category: CategoryTransient}
 		off += n
+		idx++
+	}
+	for i := range rawP {
+		n := len(PrefixPersistent) + len(rawP[i].Key)
+		entries[idx] = Entry{Key: all[off : off+n], Value: rawP[i].Value, Category: CategoryPersistent}
+		off += n
+		idx++
 	}
 	if atomic.CompareAndSwapPointer(&s.lazyEntries, nil, unsafe.Pointer(&entries)) {
 		return entries
@@ -282,7 +345,7 @@ func (s *ForwardMetaSnapshot) Len() int {
 	if s.entries != nil {
 		return len(s.entries)
 	}
-	return len(s.rawPersistent)
+	return len(s.rawPersistent) + len(s.rawTransient)
 }
 
 // Map returns a fresh prefixed map for consumers that need a mutable map. The

@@ -175,11 +175,89 @@ func TestMetainfoUsesStdlibValueCtx(t *testing.T) {
 	if got := reflect.TypeOf(WithValue(context.Background(), "k", "v")).String(); got != "*context.valueCtx" {
 		t.Fatalf("WithValue wrapper type = %s, want *context.valueCtx", got)
 	}
-	if got := reflect.TypeOf(WithBackwardValuesInline(context.Background())).String(); got != "*context.valueCtx" {
-		t.Fatalf("WithBackwardValuesInline wrapper type = %s, want *context.valueCtx", got)
+	if got := reflect.TypeOf(WithBackwardValuesInline(context.Background())).String(); got != "*metainfo.bwInlineRecvCtx" {
+		t.Fatalf("WithBackwardValuesInline wrapper type = %s, want *metainfo.bwInlineRecvCtx", got)
 	}
-	if got := reflect.TypeOf(WithBackwardValuesToSendInline(context.Background())).String(); got != "*context.valueCtx" {
-		t.Fatalf("WithBackwardValuesToSendInline wrapper type = %s, want *context.valueCtx", got)
+	if got := reflect.TypeOf(WithBackwardValuesToSendInline(context.Background())).String(); got != "*metainfo.bwInlineSendCtx" {
+		t.Fatalf("WithBackwardValuesToSendInline wrapper type = %s, want *metainfo.bwInlineSendCtx", got)
+	}
+}
+
+func TestWithBackwardValuesInlineEightSlotsZeroMap(t *testing.T) {
+	base := context.Background()
+	ctx := WithBackwardValuesInline(base)
+	SetBackwardValues(ctx, "a", "1", "b", "2", "c", "3", "d", "4", "e", "5", "f", "6", "g", "7", "h", "8")
+	if v, ok := RecvBackwardValue(ctx, "h"); !ok || v != "8" {
+		t.Fatalf("inline recv h = %q/%v, want 8", v, ok)
+	}
+	store := ctx.Value(bwCtxKeyRecv).(*bwInlineRecvValue)
+	if store.n != bwRecvInlineSlots || store.kvs != nil {
+		t.Fatalf("expected 8 inline slots and nil map, got n=%d kvs=%v", store.n, store.kvs)
+	}
+	SetBackwardValue(ctx, "i", "9")
+	if all := RecvAllBackwardValues(ctx); len(all) != 9 || all["a"] != "1" || all["h"] != "8" || all["i"] != "9" {
+		t.Fatalf("spill all = %v", all)
+	}
+
+	directAllocs := testing.AllocsPerRun(200, func() {
+		c := WithBackwardValuesInline(base)
+		SetBackwardValues(c, "a", "1", "b", "2", "c", "3", "d", "4", "e", "5", "f", "6", "g", "7", "h", "8")
+		_ = c
+	})
+	if directAllocs > 1 {
+		t.Fatalf("WithBackwardValuesInline(8 keys) allocs = %v, want <= 1", directAllocs)
+	}
+	parent := WithBackwardValuesInline(base)
+	forkAllocs := testing.AllocsPerRun(200, func() {
+		p := WithBackwardValuesInline(base)
+		a := ForkBackwardValues(p)
+		SetBackwardValues(a, "a", "1", "b", "2", "c", "3", "d", "4", "e", "5", "f", "6", "g", "7", "h", "8")
+		PublishBackwardValues(a)
+	})
+	if forkAllocs > 2 {
+		t.Fatalf("WithBackwardValuesInline+Fork+8+Publish allocs = %v, want <= 2", forkAllocs)
+	}
+	parentStore := parent.Value(bwCtxKeyRecv).(*bwInlineRecvValue)
+	attemptOnlyAllocs := testing.AllocsPerRun(200, func() {
+		parentStore.n = 0
+		parentStore.kvs = nil
+		a := ForkBackwardValues(parent)
+		SetBackwardValues(a, "a", "1", "b", "2", "c", "3", "d", "4", "e", "5", "f", "6", "g", "7", "h", "8")
+		PublishBackwardValues(a)
+	})
+	if attemptOnlyAllocs > 1 {
+		t.Fatalf("Fork+8+Publish allocs = %v, want <= 1", attemptOnlyAllocs)
+	}
+
+	// Verify 8-key child publishing into an empty 4-slot bwInlineCtxValue spills cleanly.
+	p4 := &bwInlineCtxValue{}
+	p4Ctx := context.WithValue(base, bwCtxKeyRecv, p4)
+	a4 := ForkBackwardValues(p4Ctx)
+	SetBackwardValues(a4, "a", "1", "b", "2", "c", "3", "d", "4", "e", "5", "f", "6", "g", "7", "h", "8")
+	PublishBackwardValues(a4)
+	if p4.n != backwardInlineSlots || len(p4.kvs) != 4 {
+		t.Fatalf("publish 8->4 parent n=%d len(kvs)=%d, want 4/4", p4.n, len(p4.kvs))
+	}
+	if got := RecvAllBackwardValues(p4Ctx); len(got) != 8 || got["a"] != "1" || got["h"] != "8" {
+		t.Fatalf("publish 8->4 values = %v", got)
+	}
+
+	// Regression: forking an overflowed 4-slot bwInlineCtxValue into an 8-slot
+	// backwardAttempt must update existing overflow keys in kvs without duplicating them inline.
+	ov := &bwInlineCtxValue{}
+	ovCtx := context.WithValue(base, bwCtxKeyRecv, ov)
+	SetBackwardValues(ovCtx, "a", "1", "b", "2", "c", "3", "d", "4", "e", "5")
+	aOv := ForkBackwardValues(ovCtx)
+	SetBackwardValue(aOv, "e", "new")
+	if v, ok := RecvBackwardValue(aOv, "e"); !ok || v != "new" {
+		t.Fatalf("RecvBackwardValue(aOv, e) = %q/%v, want new/true", v, ok)
+	}
+	if all := RecvAllBackwardValues(aOv); len(all) != 5 || all["e"] != "new" {
+		t.Fatalf("RecvAllBackwardValues(aOv) = %v (len=%d), want len=5 and e=new", all, len(all))
+	}
+	PublishBackwardValues(aOv)
+	if v, ok := RecvBackwardValue(ovCtx, "e"); !ok || v != "new" {
+		t.Fatalf("after publish RecvBackwardValue(ovCtx, e) = %q/%v, want new/true", v, ok)
 	}
 }
 
@@ -222,11 +300,20 @@ func TestWithBackwardValuesToSendInline(t *testing.T) {
 		SendBackwardValues(c, "a", "1", "b", "2", "c", "3", "d", "4")
 		_ = c
 	})
-	if inlineAllocs > 2 {
-		t.Fatalf("WithBackwardValuesToSendInline(4 keys) allocs = %v, want <= 2", inlineAllocs)
+	if inlineAllocs > 1 {
+		t.Fatalf("WithBackwardValuesToSendInline(4 keys) allocs = %v, want <= 1", inlineAllocs)
 	}
 	if plainAllocs <= inlineAllocs {
 		t.Fatalf("expected inline (%v) < plain (%v) allocs", inlineAllocs, plainAllocs)
+	}
+	// UnwrapFrameworkContext strips bwInlineSendCtx for send-side stores only.
+	sendInline := WithBackwardValuesToSendInline(base)
+	if next, ok := UnwrapFrameworkContext(sendInline, "method"); !ok || next != base {
+		t.Fatalf("UnwrapFrameworkContext(sendInline) = (%v, %v), want (base, true)", next, ok)
+	}
+	recvInline := WithBackwardValuesInline(base)
+	if _, ok := UnwrapFrameworkContext(recvInline, "method"); ok {
+		t.Fatal("UnwrapFrameworkContext must not strip recv-side bwInlineRecvCtx")
 	}
 }
 

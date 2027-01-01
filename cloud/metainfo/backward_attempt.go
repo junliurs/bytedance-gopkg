@@ -21,6 +21,7 @@ import "context"
 type bwParent struct {
 	plain  *bwCtxValue
 	inline *bwInlineCtxValue
+	recv8  *bwInlineRecvValue
 }
 
 func (p *bwParent) lock() {
@@ -29,6 +30,8 @@ func (p *bwParent) lock() {
 		p.plain.lock()
 	case p.inline != nil:
 		p.inline.lock()
+	case p.recv8 != nil:
+		p.recv8.lock()
 	}
 }
 
@@ -38,6 +41,8 @@ func (p *bwParent) unlock() {
 		p.plain.unlock()
 	case p.inline != nil:
 		p.inline.unlock()
+	case p.recv8 != nil:
+		p.recv8.unlock()
 	}
 }
 
@@ -47,6 +52,8 @@ func (p *bwParent) rlock() {
 		p.plain.rlock()
 	case p.inline != nil:
 		p.inline.rlock()
+	case p.recv8 != nil:
+		p.recv8.rlock()
 	}
 }
 
@@ -56,6 +63,8 @@ func (p *bwParent) runlock() {
 		p.plain.runlock()
 	case p.inline != nil:
 		p.inline.runlock()
+	case p.recv8 != nil:
+		p.recv8.runlock()
 	}
 }
 
@@ -65,6 +74,8 @@ func (p *bwParent) setLocked(k, v string) {
 		p.plain.setLocked(k, v)
 	case p.inline != nil:
 		p.inline.setLocked(k, v)
+	case p.recv8 != nil:
+		p.recv8.setLocked(k, v)
 	}
 }
 
@@ -74,15 +85,19 @@ func (p *bwParent) reserveMapLocked(extra int) {
 		p.plain.reserveMapLocked(extra)
 	case p.inline != nil:
 		p.inline.reserveMapLocked(extra)
+	case p.recv8 != nil:
+		p.recv8.reserveMapLocked(extra)
 	}
 }
 
-func (p *bwParent) snapshotLocked() (n int, ks [backwardInlineSlots]string, vs [backwardInlineSlots]string, kvs map[string]string) {
+func (p *bwParent) snapshotLocked() (n int, ks [bwRecvInlineSlots]string, vs [bwRecvInlineSlots]string, kvs map[string]string) {
 	switch {
 	case p.plain != nil:
 		return p.plain.snapshotLocked()
 	case p.inline != nil:
 		return p.inline.snapshotLocked()
+	case p.recv8 != nil:
+		return p.recv8.snapshotLocked()
 	}
 	return
 }
@@ -90,9 +105,9 @@ func (p *bwParent) snapshotLocked() (n int, ks [backwardInlineSlots]string, vs [
 type backwardAttempt struct {
 	context.Context
 	parent    bwParent
-	recv      bwInlineCtxValue
+	recv      bwInlineRecvValue
 	initialN  int
-	initial   [backwardInlineSlots]string
+	initial   [bwRecvInlineSlots]string
 	overflow  map[string]string
 	published bool
 }
@@ -107,6 +122,8 @@ func ForkBackwardValues(ctx context.Context) context.Context {
 		parent.plain = p
 	case *bwInlineCtxValue:
 		parent.inline = p
+	case *bwInlineRecvValue:
+		parent.recv8 = p
 	default:
 		return ctx
 	}
@@ -159,10 +176,23 @@ func PublishBackwardValues(ctx context.Context) {
 	parent.lock()
 	defer parent.unlock()
 	if a.initialN == 0 && len(a.overflow) == 0 {
-		if parent.inline != nil && parent.inline.n == 0 && len(parent.inline.kvs) == 0 {
-			parent.inline.n, parent.inline.ks, parent.inline.vs = child.n, child.ks, child.vs
+		if parent.recv8 != nil && parent.recv8.n == 0 && len(parent.recv8.kvs) == 0 {
+			parent.recv8.n, parent.recv8.ks, parent.recv8.vs = child.n, child.ks, child.vs
+			parent.recv8.kvs = child.kvs
+			child.n = 0
+			child.ks = [bwRecvInlineSlots]string{}
+			child.vs = [bwRecvInlineSlots]string{}
+			child.kvs = nil
+			return
+		}
+		if parent.inline != nil && parent.inline.n == 0 && len(parent.inline.kvs) == 0 && child.n <= backwardInlineSlots {
+			parent.inline.n = child.n
+			copy(parent.inline.ks[:], child.ks[:child.n])
+			copy(parent.inline.vs[:], child.vs[:child.n])
 			parent.inline.kvs = child.kvs
 			child.n = 0
+			child.ks = [bwRecvInlineSlots]string{}
+			child.vs = [bwRecvInlineSlots]string{}
 			child.kvs = nil
 			return
 		}
@@ -177,6 +207,8 @@ func PublishBackwardValues(ctx context.Context) {
 				parent.plain.kvs[child.ks[i]] = child.vs[i]
 			}
 			child.n = 0
+			child.ks = [bwRecvInlineSlots]string{}
+			child.vs = [bwRecvInlineSlots]string{}
 			return
 		}
 	}
