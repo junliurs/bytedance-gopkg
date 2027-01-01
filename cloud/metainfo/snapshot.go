@@ -20,7 +20,7 @@ const (
 // nodeCache is the request-scoped forward-snapshot cache. One node is shared
 // by every RPC of an HTTP request; the snapshot and the unmodified forward
 // JSON are built once and reused. Pointer-bearing fields are packed first to
-// keep GC ptrdata at 128 B within the 160 B size class.
+// keep GC ptrdata at 112 B and sizeof(nodeCache) at 144 B within the 160 B size class.
 type nodeCache struct {
 	snap     unsafe.Pointer // *ForwardMetaSnapshot (points to &snapVal)
 	snapVal  ForwardMetaSnapshot
